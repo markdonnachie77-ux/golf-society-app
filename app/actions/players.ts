@@ -27,7 +27,9 @@ export async function listAllPlayers(sortByHandicap?: "asc" | "desc"): Promise<P
   let query = supabase
     .from("players")
     .select("id, first_name, last_name, current_handicap, role")
-    .eq("society_id", societyId);
+    .eq("society_id", societyId)
+    // Registrations awaiting admin approval aren't members yet.
+    .eq("status", "approved");
 
   query = sortByHandicap
     ? query.order("current_handicap", { ascending: sortByHandicap === "asc" })
@@ -69,6 +71,7 @@ export async function getPlayerProfile(playerId: string) {
     .select("id, first_name, last_name, current_handicap, role, created_at")
     .eq("id", playerId)
     .eq("society_id", societyId)
+    .eq("status", "approved")
     .single();
 
   if (playerError || !player) return null;

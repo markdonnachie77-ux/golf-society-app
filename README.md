@@ -1880,6 +1880,50 @@ Handicap Index has replaced it.
 
 **Needs migration 0029 applied in Supabase** before the button will work.
 
+## Admin approval of new registrations
+
+People registering more than once (and anyone at all being able to join) is
+handled by an approval step. Registering through the public form now
+creates a **pending** player: no session is started, they land on a
+"waiting for approval" page, and they don't appear in the login list or the
+member directory until an admin approves them. Admins get a new
+**Registrations** section (`/admin/registrations`, linked from the
+dashboard with a count badge when anything is waiting) listing pending
+registrations oldest first, each with **Approve** or **Reject**
+(`app/actions/registrations.ts`, migration `0030_player_registration_status.sql`).
+
+**Duplicate hints:** each pending registration is checked against every
+member and every other pending registration, flagging the same name
+(ignoring case and spacing) or the same email, with the existing member's
+handicap shown so the admin can see at a glance who it is
+(`lib/registration-duplicates.ts`, unit tested). Reject the duplicate; the
+original keeps their rounds and handicap.
+
+**Reject deletes the registration.** A pending player has no rounds, event
+registrations or handicap history, so nothing else needs cleaning up, and
+the delete itself is filtered to pending rows so it can never remove an
+approved member. They can register again if rejected by mistake.
+
+**Who is unaffected:** every player who existed before the migration is
+approved (the column default is `approved` on purpose), and players an admin
+adds directly are approved straight away, since adding them is the
+approval. Only the public form creates pending players.
+
+**Where pending players are hidden or blocked:** the login list, the member
+directory and profile pages, the "log a round on behalf of" picker, admin
+event registration, and `loginPlayer` itself (which refuses a pending
+player even for a crafted request).
+
+**One behaviour change to know about:** the event QR-code flow (scan, log in
+or register, land on the event) no longer completes for a brand-new
+registrant, because they can't log in until approved. They land on the
+waiting page instead; once approved they log in and open the event link
+again.
+
+**Apply migration 0030 BEFORE deploying this code.** The app now filters on
+the new column, so deploying first would leave the login list empty until
+the migration is run.
+
 ## Admins logging a round on behalf of a player
 
 `/rounds/new` shows an extra "Log this round for" picker, admin-only —

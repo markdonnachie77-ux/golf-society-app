@@ -120,23 +120,28 @@ export async function registerPlayer(formData: FormData): Promise<ActionResult> 
       current_handicap: data.initialHandicap,
       pin_hash: pinHash,
       role: "player",
+      // Self-registrations wait for an admin (/admin/registrations) —
+      // no session is created and they don't appear in the login list
+      // or member directory until approved. Explicit rather than left to
+      // the column default, which is 'approved' so that every player who
+      // existed before this feature stays approved.
+      status: "pending",
       // Explicit, not left to the column's DB default — the default only
       // covers the one original society. A real registration must always
       // be stamped with whichever society this request actually resolved
       // to, so it's correct the moment a second tenant exists.
       society_id: societyId,
     })
-    .select("id, role")
+    .select("id")
     .single();
 
   if (error || !player) {
     return { ok: false, error: "Could not create your player profile. Please try again." };
   }
 
-  const token = await createSessionToken({ playerId: player.id, role: player.role, societyId });
-  await setSessionCookie(token);
-
-  redirect(safeNextPath(formData.get("next")));
+  // Deliberately no session cookie here, and the "next" destination is
+  // dropped: the person can't use anything until an admin approves them.
+  redirect("/register/pending");
 }
 
 // ---------- Admin-created players ----------
@@ -222,6 +227,8 @@ export async function adminCreatePlayer(formData: FormData): Promise<CreatedPlay
       current_handicap: data.initialHandicap,
       pin_hash: pinHash,
       role: "player",
+      // An admin adding someone is the approval — no queue for these.
+      status: "approved",
       society_id: societyId,
     })
     .select("id, first_name, last_name")
@@ -306,7 +313,7 @@ export async function loginPlayer(formData: FormData): Promise<ActionResult> {
 
   const { data: player, error } = await supabase
     .from("players")
-    .select("id, pin_hash, role, society_id")
+    .select("id, pin_hash, role, society_id, status")
     .eq("id", playerId)
     .single();
 
@@ -320,6 +327,12 @@ export async function loginPlayer(formData: FormData): Promise<ActionResult> {
   // on the wrong tenant's subdomain.
   if (player.society_id !== societyId) {
     return { ok: false, error: "Player not found." };
+  }
+
+  // Pending players aren't in the login list, so reaching this means a
+  // crafted request; refuse before touching the PIN at all.
+  if (player.status !== "approved") {
+    return { ok: false, error: "Your registration is still waiting for admin approval." };
   }
 
   const valid = await verifyPin(pin, player.pin_hash);
@@ -351,6 +364,7 @@ export async function listPlayersForLogin() {
     .from("players")
     .select("id, first_name, last_name")
     .eq("society_id", societyId)
+    .eq("status", "approved")
     .order("last_name", { ascending: true });
 
   if (error) return [];

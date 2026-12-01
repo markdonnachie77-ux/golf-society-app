@@ -685,6 +685,7 @@ export async function adminRegisterPlayer(eventId: string, playerId: string): Pr
     .select("id")
     .eq("id", playerId)
     .eq("society_id", societyId)
+    .eq("status", "approved")
     .maybeSingle();
 
   if (!player) {

@@ -21,6 +21,7 @@
 // required on any Insert type unless the DB default is also removed.
 
 export type PlayerRole = "player" | "admin";
+export type PlayerStatus = "pending" | "approved";
 export type TeeColor = "white" | "yellow";
 export type RoundType = "full_18" | "front_9" | "back_9";
 export type ScorecardStatus = "pending_approval" | "approved" | "rejected";
@@ -55,6 +56,7 @@ export interface Database {
           current_handicap: number;
           pin_hash: string;
           role: PlayerRole;
+          status: PlayerStatus;
           created_at: string;
           society_id: string;
         };
@@ -66,6 +68,7 @@ export interface Database {
           current_handicap: number;
           pin_hash: string;
           role?: PlayerRole;
+          status?: PlayerStatus;
           created_at?: string;
           society_id?: string;
         };

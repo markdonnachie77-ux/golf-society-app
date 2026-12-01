@@ -5,6 +5,7 @@ import { getCurrentSocietyId } from "@/lib/tenant";
 import { getAppSettings } from "@/lib/app-settings";
 import { getPlayerGrossScoreStats } from "@/app/actions/players";
 import { listPendingEventRoundReminders } from "@/app/actions/events";
+import { countPendingRegistrations } from "@/app/actions/registrations";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { BrandEyebrow } from "@/components/brand-eyebrow";
@@ -31,6 +32,7 @@ export default async function DashboardPage() {
 
   const isAdmin = player?.role === "admin";
   const canLogRounds = isAdmin || settings.playersCanLogOwnRounds;
+  const pendingRegistrations = isAdmin ? await countPendingRegistrations() : 0;
 
   return (
     <main className="min-h-screen bg-background px-4 py-12">
@@ -69,6 +71,16 @@ export default async function DashboardPage() {
             <>
               <Button asChild variant="outline" size="sm">
                 <Link href="/admin/approvals">Approvals</Link>
+              </Button>
+              <Button asChild variant="outline" size="sm">
+                <Link href="/admin/registrations">
+                  Registrations
+                  {pendingRegistrations > 0 && (
+                    <span className="ml-2 rounded-full bg-accent px-2 py-0.5 text-xs font-medium text-accent-foreground">
+                      {pendingRegistrations}
+                    </span>
+                  )}
+                </Link>
               </Button>
               <Button asChild variant="outline" size="sm">
                 <Link href="/courses">Courses</Link>

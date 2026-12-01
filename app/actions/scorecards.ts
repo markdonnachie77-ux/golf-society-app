@@ -109,6 +109,7 @@ export async function createScorecard(formData: FormData): Promise<ActionResult>
       .select("id")
       .eq("id", onBehalfRaw)
       .eq("society_id", societyId)
+      .eq("status", "approved")
       .maybeSingle();
     if (!targetPlayer) {
       return { ok: false, error: "Invalid player selected." };
