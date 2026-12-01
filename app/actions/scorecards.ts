@@ -9,6 +9,10 @@ import { computeRound, proposedHandicapChange, computeCourseHandicap, type Round
 import { filterHolesForRoundType } from "@/lib/round-setup";
 import type { ActionResult } from "@/app/actions/auth";
 import { getAppSettings } from "@/lib/app-settings";
+import {
+  resolveEventPlayingHandicap,
+  resolveAppliedChangeAfterRecalc,
+} from "@/lib/round-event-assignment";
 
 // ---------- Course/hole lookups used while building the scorecard form ----------
 
@@ -430,7 +434,7 @@ export async function getScorecardDetail(scorecardId: string) {
   const { data: scorecard, error } = await supabase
     .from("scorecards")
     .select(
-      "id, player_id, course_id, tee_color, round_type, playing_handicap, played_at, total_gross_stroke_play, total_net_stroke_play, total_stableford_points, proposed_handicap_change, status, reviewed_at"
+      "id, player_id, course_id, tee_color, round_type, playing_handicap, played_at, total_gross_stroke_play, total_net_stroke_play, total_stableford_points, proposed_handicap_change, status, reviewed_at, event_id"
     )
     .eq("id", scorecardId)
     .eq("society_id", societyId)
@@ -495,7 +499,20 @@ export async function getScorecardDetail(scorecardId: string) {
     appliedChange = historyRow?.adjustment_amount ?? null;
   }
 
-  return { scorecard, course, scores: sortedScores, appliedChange };
+  // The event this round was played for, if any — shown on the round
+  // page so everyone can see which competition it counts towards.
+  let event: { id: string; name: string } | null = null;
+  if (scorecard.event_id) {
+    const { data: eventRow } = await supabase
+      .from("events")
+      .select("id, name")
+      .eq("id", scorecard.event_id)
+      .eq("society_id", societyId)
+      .maybeSingle();
+    event = eventRow ?? null;
+  }
+
+  return { scorecard, course, scores: sortedScores, appliedChange, event };
 }
 
 // ---------- Society-wide feed ----------
@@ -676,6 +693,355 @@ export async function deleteRound(scorecardId: string): Promise<ActionResult> {
 
   if (error) {
     return { ok: false, error: error.message || "Could not delete this round." };
+  }
+
+  return { ok: true };
+}
+
+// ---------- Retroactively assigning a round to an event (admin only) ----------
+
+export interface RoundEventAssignmentPreview {
+  playingHandicap: { before: number; after: number };
+  stablefordPoints: { before: number; after: number };
+  netStrokes: { before: number | null; after: number | null };
+  /** Proposed change for a pending/rejected round, the change actually
+   * applied for an approved one. */
+  handicapChange: { before: number | null; after: number | null };
+  /** Non-zero only for an approved round whose applied change moves: how
+   * much the player's CURRENT handicap will shift. */
+  playerHandicapDelta: number;
+}
+
+export interface RoundEventAssignmentOption {
+  eventId: string;
+  eventName: string;
+  /** Set when this event can't take the round — shown to the admin so
+   * they know what to fix, rather than the event silently not appearing. */
+  blockedReason: string | null;
+  preview: RoundEventAssignmentPreview | null;
+}
+
+interface PreparedAssignment {
+  eventId: string;
+  eventName: string;
+  expectedStatus: string;
+  expectedApplied: number | null;
+  playingHandicap: number;
+  totalGross: number | null;
+  totalNet: number | null;
+  totalStableford: number;
+  newProposed: number;
+  newApplied: number | null;
+  scoresJson: { hole_id: string; net_strokes: number | null; stableford_points: number }[];
+  preview: RoundEventAssignmentPreview;
+}
+
+/**
+ * Validates a round/event pairing and recalculates the round as if it
+ * had been linked at submission time. Mirrors createScorecard's
+ * event-linking block (same checks, same per-event overrides, same
+ * Competition Handicap Index rules via lib/round-event-assignment.ts) —
+ * if one changes, check the other. Scores are recomputed from the
+ * STORED gross scores, never from anything client-supplied.
+ */
+async function prepareAssignment(
+  societyId: string,
+  scorecardId: string,
+  eventId: string
+): Promise<{ ok: true; prepared: PreparedAssignment } | { ok: false; reason: string }> {
+  const supabase = createServiceClient();
+
+  const { data: scorecard } = await supabase
+    .from("scorecards")
+    .select(
+      "id, player_id, course_id, tee_color, round_type, playing_handicap, played_at, total_gross_stroke_play, total_net_stroke_play, total_stableford_points, proposed_handicap_change, status, event_id"
+    )
+    .eq("id", scorecardId)
+    .eq("society_id", societyId)
+    .maybeSingle();
+  if (!scorecard) return { ok: false, reason: "Round not found." };
+  if (scorecard.event_id) return { ok: false, reason: "This round is already linked to an event." };
+
+  const { data: event } = await supabase
+    .from("events")
+    .select(
+      "id, name, course_id, event_date, status, leaderboard_confirmed_at, uses_competition_handicap_index, tee_color, override_handicap_rates, handicap_cut_per_point, handicap_increase_per_point, cut_target_override, increase_threshold_override, courses(white_course_rating, white_slope_rating, yellow_course_rating, yellow_slope_rating)"
+    )
+    .eq("id", eventId)
+    .eq("society_id", societyId)
+    .maybeSingle();
+  if (!event || event.status !== "published") {
+    return { ok: false, reason: "That event could not be found." };
+  }
+  if (event.course_id !== scorecard.course_id || event.event_date !== scorecard.played_at) {
+    return { ok: false, reason: "This round's course and date don't match the event." };
+  }
+  if (event.leaderboard_confirmed_at) {
+    return {
+      ok: false,
+      reason:
+        "This event's leaderboard has already been confirmed, so its result is locked. Rounds can't be added after confirmation.",
+    };
+  }
+
+  const { data: registration } = await supabase
+    .from("event_registrations")
+    .select("id")
+    .eq("event_id", eventId)
+    .eq("player_id", scorecard.player_id)
+    .eq("society_id", societyId)
+    .maybeSingle();
+  if (!registration) {
+    return {
+      ok: false,
+      reason:
+        "This player isn't registered for the event. Register them from the event page first, then come back.",
+    };
+  }
+
+  const { data: existing } = await supabase
+    .from("scorecards")
+    .select("id")
+    .eq("event_id", eventId)
+    .eq("player_id", scorecard.player_id)
+    .eq("society_id", societyId)
+    .neq("status", "rejected")
+    .limit(1);
+  if (existing && existing.length > 0) {
+    return { ok: false, reason: "This player already has a round linked to this event." };
+  }
+
+  const { data: course } = await supabase
+    .from("courses")
+    .select("id, handicap_cut_per_point, handicap_increase_per_point, increase_threshold, cut_target")
+    .eq("id", scorecard.course_id)
+    .eq("society_id", societyId)
+    .maybeSingle();
+  if (!course) return { ok: false, reason: "That course could not be found." };
+
+  const { data: allHoles } = await supabase
+    .from("holes")
+    .select("id, hole_number, par, stroke_index")
+    .eq("course_id", scorecard.course_id)
+    .eq("society_id", societyId);
+  if (!allHoles) return { ok: false, reason: "Could not load this course's holes." };
+
+  const expectedHoles = filterHolesForRoundType(allHoles, scorecard.round_type as RoundType);
+  const par = allHoles.reduce((sum, h) => sum + h.par, 0);
+
+  const { data: storedScores } = await supabase
+    .from("scores")
+    .select("hole_id, gross_strokes, picked_up")
+    .eq("scorecard_id", scorecardId)
+    .eq("society_id", societyId);
+  const scoreByHoleId = new Map((storedScores ?? []).map((r) => [r.hole_id, r]));
+  if (
+    expectedHoles.length === 0 ||
+    scoreByHoleId.size !== expectedHoles.length ||
+    !expectedHoles.every((h) => scoreByHoleId.has(h.id))
+  ) {
+    return {
+      ok: false,
+      reason: "This round's stored scores no longer match the course's holes, so it can't be recalculated.",
+    };
+  }
+
+  const eventCourse = event.courses as unknown as {
+    white_course_rating: number | null;
+    white_slope_rating: number | null;
+    yellow_course_rating: number | null;
+    yellow_slope_rating: number | null;
+  } | null;
+  const courseRating =
+    event.tee_color === "white" ? eventCourse?.white_course_rating : eventCourse?.yellow_course_rating;
+  const slopeRating =
+    event.tee_color === "white" ? eventCourse?.white_slope_rating : eventCourse?.yellow_slope_rating;
+
+  const hc = resolveEventPlayingHandicap({
+    usesCompetitionHandicapIndex: event.uses_competition_handicap_index,
+    eventTeeColor: event.tee_color,
+    roundTeeColor: scorecard.tee_color,
+    normalHandicap: scorecard.playing_handicap,
+    courseRating: courseRating ?? null,
+    slopeRating: slopeRating ?? null,
+    par,
+  });
+  if (!hc.ok) return { ok: false, reason: hc.error };
+
+  const roundType = scorecard.round_type as RoundType;
+  const { holeResults, summary } = computeRound(
+    expectedHoles.map((h) => {
+      const stored = scoreByHoleId.get(h.id)!;
+      return {
+        holeId: h.id,
+        par: h.par,
+        strokeIndex: h.stroke_index,
+        grossStrokes: stored.gross_strokes,
+        pickedUp: stored.picked_up,
+      };
+    }),
+    hc.playingHandicap,
+    roundType
+  );
+
+  const newProposed = proposedHandicapChange(
+    summary.totalStablefordPoints,
+    roundType,
+    {
+      handicapCutPerPoint: event.override_handicap_rates
+        ? (event.handicap_cut_per_point ?? course.handicap_cut_per_point)
+        : course.handicap_cut_per_point,
+      handicapIncreasePerPoint: event.override_handicap_rates
+        ? (event.handicap_increase_per_point ?? course.handicap_increase_per_point)
+        : course.handicap_increase_per_point,
+    },
+    event.cut_target_override ?? course.cut_target,
+    event.increase_threshold_override ?? course.increase_threshold
+  );
+
+  let oldApplied: number | null = null;
+  let newApplied: number | null = null;
+  if (scorecard.status === "approved") {
+    const { data: history } = await supabase
+      .from("handicap_history")
+      .select("adjustment_amount")
+      .eq("scorecard_id", scorecardId)
+      .eq("society_id", societyId)
+      .order("effective_date", { ascending: false })
+      .limit(1);
+    oldApplied = history?.[0]?.adjustment_amount ?? null;
+    if (oldApplied === null) {
+      return { ok: false, reason: "This approved round has no handicap history to correct." };
+    }
+    newApplied = resolveAppliedChangeAfterRecalc({
+      oldProposed: scorecard.proposed_handicap_change,
+      oldApplied,
+      newProposed,
+    });
+  }
+
+  const playerHandicapDelta =
+    oldApplied !== null && newApplied !== null
+      ? Math.round((newApplied - oldApplied) * 100) / 100
+      : 0;
+
+  return {
+    ok: true,
+    prepared: {
+      eventId,
+      eventName: event.name,
+      expectedStatus: scorecard.status,
+      expectedApplied: oldApplied,
+      playingHandicap: hc.playingHandicap,
+      totalGross: summary.totalGrossStrokePlay,
+      totalNet: summary.totalNetStrokePlay,
+      totalStableford: summary.totalStablefordPoints,
+      newProposed,
+      newApplied,
+      scoresJson: holeResults.map((h) => ({
+        hole_id: h.holeId,
+        net_strokes: h.netStrokes,
+        stableford_points: h.stablefordPoints,
+      })),
+      preview: {
+        playingHandicap: { before: scorecard.playing_handicap, after: hc.playingHandicap },
+        stablefordPoints: {
+          before: scorecard.total_stableford_points ?? 0,
+          after: summary.totalStablefordPoints,
+        },
+        netStrokes: { before: scorecard.total_net_stroke_play, after: summary.totalNetStrokePlay },
+        handicapChange:
+          scorecard.status === "approved"
+            ? { before: oldApplied, after: newApplied }
+            : { before: scorecard.proposed_handicap_change, after: newProposed },
+        playerHandicapDelta,
+      },
+    },
+  };
+}
+
+/**
+ * Every published event on this round's course and date, each either
+ * assignable (with a before/after preview) or blocked with the reason.
+ * Empty when the round is already linked to an event.
+ */
+export async function getRoundEventAssignmentOptions(
+  scorecardId: string
+): Promise<RoundEventAssignmentOption[]> {
+  await requireAdmin();
+  const societyId = await getCurrentSocietyId();
+  const supabase = createServiceClient();
+
+  const { data: scorecard } = await supabase
+    .from("scorecards")
+    .select("id, course_id, played_at, event_id")
+    .eq("id", scorecardId)
+    .eq("society_id", societyId)
+    .maybeSingle();
+  if (!scorecard || scorecard.event_id) return [];
+
+  const { data: events } = await supabase
+    .from("events")
+    .select("id, name")
+    .eq("society_id", societyId)
+    .eq("status", "published")
+    .eq("course_id", scorecard.course_id)
+    .eq("event_date", scorecard.played_at)
+    .order("name", { ascending: true });
+
+  const options: RoundEventAssignmentOption[] = [];
+  for (const e of events ?? []) {
+    const result = await prepareAssignment(societyId, scorecardId, e.id);
+    options.push(
+      result.ok
+        ? { eventId: e.id, eventName: e.name, blockedReason: null, preview: result.prepared.preview }
+        : { eventId: e.id, eventName: e.name, blockedReason: result.reason, preview: null }
+    );
+  }
+  return options;
+}
+
+export async function assignRoundToEvent(
+  scorecardId: string,
+  eventId: string
+): Promise<ActionResult> {
+  await requireAdmin();
+  const societyId = await getCurrentSocietyId();
+  const supabase = createServiceClient();
+
+  if (
+    !z.string().uuid().safeParse(scorecardId).success ||
+    !z.string().uuid().safeParse(eventId).success
+  ) {
+    return { ok: false, error: "Invalid round or event." };
+  }
+
+  // prepareAssignment scopes the round AND the event to this society
+  // before anything is passed to the RPC, which has no tenant awareness
+  // of its own (same reasoning as deleteRound above).
+  const result = await prepareAssignment(societyId, scorecardId, eventId);
+  if (!result.ok) return { ok: false, error: result.reason };
+  const p = result.prepared;
+
+  // Cast bypasses TypeScript's .rpc() argument-shape check — see the
+  // identical comment in approveScorecard (app/actions/approvals.ts).
+  const { error } = await (supabase.rpc as any)("assign_round_to_event", {
+    p_scorecard_id: scorecardId,
+    p_event_id: eventId,
+    p_event_name: p.eventName,
+    p_expected_status: p.expectedStatus,
+    p_expected_applied: p.expectedApplied,
+    p_playing_handicap: p.playingHandicap,
+    p_total_gross: p.totalGross,
+    p_total_net: p.totalNet,
+    p_total_stableford: p.totalStableford,
+    p_new_proposed: p.newProposed,
+    p_new_applied: p.newApplied,
+    p_scores: p.scoresJson,
+  });
+
+  if (error) {
+    return { ok: false, error: error.message || "Could not assign this round to the event." };
   }
 
   return { ok: true };

@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { requireSession } from "@/lib/auth";
-import { getScorecardDetail } from "@/app/actions/scorecards";
+import { getScorecardDetail, getRoundEventAssignmentOptions } from "@/app/actions/scorecards";
+import { AdminAssignEventPanel } from "@/components/admin-assign-event-panel";
 import { AdminApprovalPanel } from "@/components/admin-approval-panel";
 import { AdminDeleteRoundPanel } from "@/components/admin-delete-round-panel";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -33,9 +34,13 @@ export default async function ScorecardDetailPage({
     notFound();
   }
 
-  const { scorecard, course, scores, appliedChange } = result;
+  const { scorecard, course, scores, appliedChange, event } = result;
   const rows = scores as unknown as ScoreRow[];
   const pickedUpCount = rows.filter((r) => r.picked_up).length;
+  const assignmentOptions =
+    session.role === "admin" && !scorecard.event_id
+      ? await getRoundEventAssignmentOptions(scorecard.id)
+      : null;
 
   return (
     <main className="min-h-screen bg-background px-4 py-12">
@@ -64,6 +69,14 @@ export default async function ScorecardDetailPage({
               Played {new Date(scorecard.played_at).toLocaleDateString()} · {scorecard.tee_color}{" "}
               tees · playing handicap {scorecard.playing_handicap}
             </CardDescription>
+            {event && (
+              <p className="text-sm text-muted-foreground">
+                Played in{" "}
+                <Link href={`/events/${event.id}`} className="font-medium text-foreground underline">
+                  {event.name}
+                </Link>
+              </p>
+            )}
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-3 gap-4 font-numeral">
@@ -104,6 +117,16 @@ export default async function ScorecardDetailPage({
             <AdminApprovalPanel
               scorecardId={scorecard.id}
               proposedChange={scorecard.proposed_handicap_change ?? 0}
+            />
+          </div>
+        )}
+
+        {assignmentOptions && (
+          <div className="mt-6">
+            <AdminAssignEventPanel
+              scorecardId={scorecard.id}
+              status={scorecard.status}
+              options={assignmentOptions}
             />
           </div>
         )}

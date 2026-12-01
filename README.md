@@ -1835,6 +1835,51 @@ for drafts, since a draft's URL is invisible to everyone but admins.
 Anyone opening the link while logged out is sent to login and returned to
 the event afterwards. No migration or new dependency.
 
+## Assigning a round to an event afterwards (admin)
+
+If a round was entered without picking the competition it was played for,
+an admin can fix that from the round's page: an **Assign to event** panel
+lists the published events on that round's course and date, shows exactly
+what will change, and links it on confirmation
+(`assignRoundToEvent` / `getRoundEventAssignmentOptions` in
+`app/actions/scorecards.ts`, migration `0029_assign_round_to_event.sql`).
+The round page also now shows "Played in <event>" for any linked round.
+
+**It recalculates the round, it doesn't just tag it.** Linking at
+submission time changes a round's numbers (Competition Handicap Index
+changes the playing handicap, so net strokes and Stableford points move;
+the event's rate and threshold overrides change the proposed handicap
+change), so assigning later applies the same rules, from the round's
+stored gross scores. The panel shows before and after for playing
+handicap, Stableford points, net strokes and handicap change, so nothing
+changes unseen.
+
+**Playing handicap for Competition Handicap Index events** is worked out
+from the round's own stored playing handicap (the ordinary handicap it was
+played off), not the player's current handicap, which may have moved since,
+including because of this very round.
+
+**Rounds that are already approved** have already changed the player's
+handicap. Assigning corrects that by the difference only: the player's
+current handicap and the round's handicap history row move together in one
+transaction. If the admin had originally approved the round with a manual
+override (applied differs from proposed), that manual amount is left alone
+rather than replaced by the recalculation. Same known limitation as
+deleting a round: the handicap snapshot on later history rows isn't
+rewritten; the current handicap itself is always right.
+
+**What blocks it** (each shown against the event in the panel): the round's
+course or date doesn't match; the player isn't registered for the event
+(register them from the event page first); the event's leaderboard has been
+confirmed (confirmation is permanent, so a round can't be added to a locked
+result); the player already has a round for that event; a Competition
+Handicap event whose tee differs from the one the round was played off.
+Rounds that are already linked to an event can't be moved or unlinked,
+because the original playing handicap isn't recoverable once a Competition
+Handicap Index has replaced it.
+
+**Needs migration 0029 applied in Supabase** before the button will work.
+
 ## Admins logging a round on behalf of a player
 
 `/rounds/new` shows an extra "Log this round for" picker, admin-only —
